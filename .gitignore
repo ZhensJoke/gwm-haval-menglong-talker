@@ -1,0 +1,7 @@
+out/
+*.apk
+*.keystore
+*.jks
+local.properties
+.idea/
+.gradle/
