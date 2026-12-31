@@ -7,6 +7,8 @@ import android.app.Dialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.provider.OpenableColumns;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -45,16 +47,27 @@ public class MainActivity extends Activity implements TalkService.UiListener {
     private static final int REQ_PERM = 11;
     private static final int REQ_OVERLAY = 12;
     private static final int REQ_IMPORT = 13;
+    private static final int REQ_MUSIC = 14;
 
     private SharedPreferences sp;
     private SoundCatalog catalog;
     private EventSounds events;
+    private MusicStore musicStore;
 
     private LinearLayout root;
     private LinearLayout pageTalk;
     private LinearLayout pageEvents;
     private LinearLayout pageLibrary;
+    private LinearLayout pageMusic;
     private LinearLayout pageSettings;
+    private LinearLayout musicList;
+    private TextView musicNow;
+    private TextView musicTime;
+    private TextView musicHintView;
+    private SeekBar musicSeek;
+    private Button musicToggleBtn;
+    private boolean musicSeeking;
+    private String lastMusicPath = "";
     private Button talkBtn;
     private LinearLayout quickBox;
     private Button[] quickBtns;
@@ -76,6 +89,7 @@ public class MainActivity extends Activity implements TalkService.UiListener {
         sp = Prefs.of(this);
         catalog = new SoundCatalog(this);
         events = new EventSounds(this);
+        musicStore = new MusicStore();
         catalog.ensurePublicDirs();
         applyMigratedKeys(catalog.takeMigratedKeys());
         buildUi();
@@ -92,6 +106,7 @@ public class MainActivity extends Activity implements TalkService.UiListener {
         refreshEvents();
         refreshLibrary();
         refreshQuick();
+        refreshMusicPage();
         scanFactoryIfNeeded();
     }
 
@@ -125,6 +140,7 @@ public class MainActivity extends Activity implements TalkService.UiListener {
             catalog.reload();
             refreshLibrary();
             refreshQuick();
+            refreshMusicPage();
             if (pickerFill != null) pickerFill.run();
         } catch (Exception e) {
             AppLog.write("刷新音效库失败：" + e.getMessage());
@@ -140,6 +156,18 @@ public class MainActivity extends Activity implements TalkService.UiListener {
     public void onConnect(boolean ok) {
         if (ok) toast("喇叭连接正常");
         else Toast.makeText(this, "喇叭连接异常", Toast.LENGTH_LONG).show();
+    }
+
+    @Override
+    public void onMusicChanged() {
+        String path = TalkService.inst == null ? "" : TalkService.inst.musicPath();
+        if (path == null) path = "";
+        if (!path.equals(lastMusicPath)) {
+            lastMusicPath = path;
+            refreshMusicPage();
+            return;
+        }
+        updateMusicControls();
     }
 
     private void buildUi() {
@@ -165,12 +193,14 @@ public class MainActivity extends Activity implements TalkService.UiListener {
         nav.addView(navBtn("喊话", v -> showPage(pageTalk)), navLp());
         nav.addView(navBtn("事件音效", v -> openEventsPage()), navLp());
         nav.addView(navBtn("音效库", v -> showPage(pageLibrary)), navLp());
+        nav.addView(navBtn("音乐", v -> showPage(pageMusic)), navLp());
         nav.addView(navBtn("设置", v -> showPage(pageSettings)), navLp());
         root.addView(nav);
 
         pageTalk = buildTalkPage();
         pageEvents = new LinearLayout(this);
         pageLibrary = new LinearLayout(this);
+        pageMusic = buildMusicPage();
         pageSettings = new LinearLayout(this);
         pageEvents.setOrientation(LinearLayout.VERTICAL);
         pageLibrary.setOrientation(LinearLayout.VERTICAL);
@@ -179,6 +209,7 @@ public class MainActivity extends Activity implements TalkService.UiListener {
         root.addView(pageTalk, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(pageEvents, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(pageLibrary, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(pageMusic, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(pageSettings, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         root.addView(buildVolBar());
         setContentView(root);
@@ -731,7 +762,9 @@ public class MainActivity extends Activity implements TalkService.UiListener {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         String portNote = TalkService.inst == null ? "请先等待后台服务启动" : TalkService.inst.uploadStartNote();
-        root.addView(text("保存位置：\n" + catalog.uploadDir().getAbsolutePath() + "\n" + portNote,
+        root.addView(text("音效保存：\n" + catalog.uploadDir().getAbsolutePath()
+                        + "\n音乐保存：\n" + musicStore.musicDir().getAbsolutePath()
+                        + "\n" + portNote,
                 16, Color.parseColor("#8FA3B8"), false));
         root.addView(bigBtn("关闭窗口", "#3A4654", v -> dialog.dismiss()));
 
@@ -1754,6 +1787,9 @@ public class MainActivity extends Activity implements TalkService.UiListener {
                 toast("导入失败：" + e.getMessage());
             }
         }
+        if (requestCode == REQ_MUSIC && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            importMusicUri(data.getData());
+        }
         if (requestCode == REQ_OVERLAY) {
             boolean granted = Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(this);
             if (TalkService.inst != null && sp.getBoolean("show_ball", false) && granted) {
@@ -1846,6 +1882,251 @@ public class MainActivity extends Activity implements TalkService.UiListener {
         }
     }
 
+    private LinearLayout buildMusicPage() {
+        LinearLayout page = new LinearLayout(this);
+        page.setOrientation(LinearLayout.HORIZONTAL);
+
+        LinearLayout left = new LinearLayout(this);
+        left.setOrientation(LinearLayout.VERTICAL);
+        left.setBackground(cardBg());
+        left.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.92f);
+        leftLp.rightMargin = dp(14);
+        page.addView(left, leftLp);
+
+        left.addView(text("正在播放", 24, Color.WHITE, true));
+        musicNow = text("还没有选择歌曲", 22, Color.parseColor("#D6E2EE"), true);
+        musicNow.setPadding(0, dp(10), 0, dp(6));
+        left.addView(musicNow);
+        musicHintView = text("导入 MP3 或 WAV 后，可车内试听或从车外喇叭播放。", 16, Color.parseColor("#A8B8C8"), false);
+        left.addView(musicHintView);
+        musicTime = text("0:00 / 0:00", 20, Color.parseColor("#F0C674"), true);
+        musicTime.setPadding(0, dp(12), 0, dp(4));
+        left.addView(musicTime);
+
+        musicSeek = new SeekBar(this);
+        musicSeek.setMax(1000);
+        thickenSeek(musicSeek);
+        musicSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                int dur = musicDurationNow();
+                int pos = dur <= 0 ? 0 : (int) ((long) progress * dur / 1000L);
+                if (musicTime != null) musicTime.setText(Wav.clock(pos) + " / " + Wav.clock(dur));
+            }
+            @Override public void onStartTrackingTouch(SeekBar seekBar) {
+                musicSeeking = true;
+            }
+            @Override public void onStopTrackingTouch(SeekBar seekBar) {
+                musicSeeking = false;
+                int dur = musicDurationNow();
+                int pos = dur <= 0 ? 0 : (int) ((long) seekBar.getProgress() * dur / 1000L);
+                sendMusic("MUSIC_SEEK", null, pos, false);
+            }
+        });
+        left.addView(musicSeek, lpMatchWrap());
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        row1.setPadding(0, dp(8), 0, 0);
+        row1.addView(musicCtrlBtn("上一首", "#3A6070", v -> sendMusic("MUSIC_PREV", null, 0, false)), musicCtrlLp(true));
+        musicToggleBtn = musicCtrlBtn("播放", "#1E8E3E", v -> sendMusic("MUSIC_TOGGLE", null, 0, false));
+        row1.addView(musicToggleBtn, musicCtrlLp(true));
+        row1.addView(musicCtrlBtn("下一首", "#3A6070", v -> sendMusic("MUSIC_NEXT", null, 0, false)), musicCtrlLp(false));
+        left.addView(row1);
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setPadding(0, dp(8), 0, 0);
+        row2.addView(musicCtrlBtn("停止", "#8A4B2A", v -> sendMusic("MUSIC_STOP", null, 0, false)), musicCtrlLp(true));
+        row2.addView(musicCtrlBtn("导入歌曲", "#2A6FB0", v -> importMusic()), musicCtrlLp(false));
+        left.addView(row2);
+        left.addView(text("车外播放会整首传到音频模块，进度从真正出声后开始计时。暂停后可从原位置继续。音量跟下方滑条走。", 16, Color.parseColor("#A8B8C8"), false));
+
+        LinearLayout right = new LinearLayout(this);
+        right.setOrientation(LinearLayout.VERTICAL);
+        right.setBackground(cardBg());
+        right.setPadding(dp(14), dp(12), dp(14), dp(12));
+        right.addView(text("歌曲列表", 24, Color.WHITE, true));
+        right.addView(text("点歌名从车外播放。单首最大 30MB，解码后不超过 96MB、约 12 分钟。", 16, Color.parseColor("#A8B8C8"), false));
+        ScrollView sc = new ScrollView(this);
+        musicList = new LinearLayout(this);
+        musicList.setOrientation(LinearLayout.VERTICAL);
+        musicList.setPadding(0, dp(8), 0, 0);
+        sc.addView(musicList);
+        right.addView(sc, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        page.addView(right, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.15f));
+        page.setVisibility(View.GONE);
+        return page;
+    }
+
+    private Button musicCtrlBtn(String label, String color, View.OnClickListener click) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextSize(20);
+        b.setTextColor(Color.WHITE);
+        b.setBackground(round(color));
+        b.setOnClickListener(click);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams musicCtrlLp(boolean gap) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(64), 1f);
+        if (gap) lp.rightMargin = dp(10);
+        return lp;
+    }
+
+    private void refreshMusicPage() {
+        if (musicList == null) return;
+        if (musicStore == null) musicStore = new MusicStore();
+        musicStore.ensureDirs();
+        musicList.removeAllViews();
+        java.util.List<MusicStore.Track> tracks = musicStore.list();
+        if (tracks.isEmpty()) {
+            musicList.addView(text("还没有歌曲。点左侧「导入歌曲」选择 MP3 或 WAV。", 18, Color.parseColor("#A8B8C8"), false));
+        } else {
+            String current = TalkService.inst == null ? "" : TalkService.inst.musicPath();
+            for (MusicStore.Track track : tracks) {
+                musicList.addView(musicRow(track, track.path().equals(current)));
+            }
+        }
+        updateMusicControls();
+    }
+
+    private LinearLayout musicRow(MusicStore.Track track, boolean current) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(round(current ? "#243848" : "#1A2430"));
+        row.setPadding(dp(12), dp(8), dp(8), dp(8));
+        LinearLayout.LayoutParams rowLp = lpMatchWrap();
+        rowLp.bottomMargin = dp(8);
+        row.setLayoutParams(rowLp);
+
+        LinearLayout names = new LinearLayout(this);
+        names.setOrientation(LinearLayout.VERTICAL);
+        TextView title = text(track.name, 20, Color.WHITE, true);
+        title.setSingleLine(true);
+        names.addView(title);
+        String meta = (track.durationMs > 0 ? Wav.clock(track.durationMs) : "时长未知")
+                + "  ·  " + Math.max(1, track.bytes / 1024) + " KB";
+        names.addView(text(meta, 15, Color.parseColor("#A8B8C8"), false));
+        names.setOnClickListener(v -> sendMusic("MUSIC_PLAY", track.path(), 0, false));
+        row.addView(names, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        row.addView(soundActionBtn("车内", "#3A6070", v -> {
+            sendMusic("MUSIC_PLAY", track.path(), 0, true);
+            toast("正在车内试听：" + track.name);
+        }), rowBtnLp(true));
+        row.addView(soundActionBtn("车外", "#2A6FB0", v -> {
+            sendMusic("MUSIC_PLAY", track.path(), 0, false);
+            toast("正在车外播放：" + track.name);
+        }), rowBtnLp(true));
+        row.addView(soundActionBtn("删除", "#8A4B2A", v -> confirmDeleteMusic(track)), rowBtnLp(false));
+        return row;
+    }
+
+    private void confirmDeleteMusic(MusicStore.Track track) {
+        new AlertDialog.Builder(this)
+                .setTitle("删除歌曲")
+                .setMessage("确定删除「" + track.name + "」？")
+                .setPositiveButton("删除", (d, w) -> {
+                    if (TalkService.inst != null && track.path().equals(TalkService.inst.musicPath())) {
+                        sendMusic("MUSIC_STOP", null, 0, false);
+                    }
+                    if (musicStore.delete(track)) toast("已删除 " + track.name);
+                    else toast("删除失败");
+                    refreshMusicPage();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void updateMusicControls() {
+        if (musicNow == null) return;
+        TalkService s = TalkService.inst;
+        String name = s == null ? "" : s.musicName();
+        String hint = s == null ? "" : s.musicHint();
+        boolean playing = s != null && s.musicPlaying();
+        boolean paused = s != null && s.musicPaused();
+        boolean loading = s != null && s.musicLoading();
+        int pos = s == null ? 0 : s.musicPositionMs();
+        int dur = s == null ? 0 : s.musicDurationMs();
+        if (name == null || name.isEmpty()) musicNow.setText("还没有选择歌曲");
+        else musicNow.setText(name + (s != null && s.musicCabin() ? "  · 车内" : (playing || paused || loading ? "  · 车外" : "")));
+        if (musicHintView != null) {
+            musicHintView.setText(hint == null || hint.isEmpty()
+                    ? "导入 MP3 或 WAV 后，可车内试听或从车外喇叭播放。"
+                    : hint);
+        }
+        if (!musicSeeking) {
+            if (musicTime != null) musicTime.setText(Wav.clock(pos) + " / " + Wav.clock(dur));
+            if (musicSeek != null) musicSeek.setProgress(dur <= 0 ? 0 : (int) Math.min(1000L, (long) pos * 1000L / dur));
+        }
+        if (musicToggleBtn != null) {
+            if (loading) musicToggleBtn.setText("取消");
+            else if (playing) musicToggleBtn.setText("暂停");
+            else musicToggleBtn.setText("播放");
+        }
+    }
+
+    private int musicDurationNow() {
+        TalkService s = TalkService.inst;
+        return s == null ? 0 : s.musicDurationMs();
+    }
+
+    private void sendMusic(String action, String path, int offset, boolean cabin) {
+        startTalkService();
+        Intent i = new Intent(this, TalkService.class);
+        i.setAction(action);
+        if (path != null) i.putExtra("path", path);
+        i.putExtra("offset", offset);
+        i.putExtra("cabin", cabin);
+        startService(i);
+    }
+
+    private void importMusic() {
+        Intent i = new Intent(Intent.ACTION_GET_CONTENT);
+        i.setType("audio/*");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        startActivityForResult(Intent.createChooser(i, "选择 MP3 或 WAV"), REQ_MUSIC);
+    }
+
+    private void importMusicUri(Uri uri) {
+        toast("正在导入歌曲…");
+        new Thread(() -> {
+            try {
+                String name = queryDisplayName(uri);
+                InputStream in = getContentResolver().openInputStream(uri);
+                if (musicStore == null) musicStore = new MusicStore();
+                musicStore.importStream(in, name);
+                runOnUiThread(() -> {
+                    toast("已导入 " + (name == null ? "歌曲" : name.replaceFirst("(?i)\\.(mp3|wav)$", "")));
+                    refreshMusicPage();
+                });
+            } catch (Exception e) {
+                String msg = e.getMessage() == null ? "导入失败" : e.getMessage();
+                runOnUiThread(() -> toast("导入失败：" + msg));
+            }
+        }, "music-import").start();
+    }
+
+    private String queryDisplayName(Uri uri) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                String name = c.getString(0);
+                if (name != null && !name.trim().isEmpty()) return name.trim();
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        String last = uri.getLastPathSegment();
+        return last == null ? "song.mp3" : last;
+    }
+
     private void startTalkService() {
         Intent i = new Intent(this, TalkService.class);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
@@ -1862,9 +2143,10 @@ public class MainActivity extends Activity implements TalkService.UiListener {
         if ((currentPage == pageEvents || currentPage == pageLibrary) && page != currentPage) stopPreviewQuiet();
         currentPage = page;
         pageTalk.setVisibility(page == pageTalk ? View.VISIBLE : View.GONE);
-        if (volBar != null) volBar.setVisibility(page == pageTalk ? View.VISIBLE : View.GONE);
+        if (volBar != null) volBar.setVisibility(page == pageTalk || page == pageMusic ? View.VISIBLE : View.GONE);
         pageEvents.setVisibility(page == pageEvents ? View.VISIBLE : View.GONE);
         pageLibrary.setVisibility(page == pageLibrary ? View.VISIBLE : View.GONE);
+        if (pageMusic != null) pageMusic.setVisibility(page == pageMusic ? View.VISIBLE : View.GONE);
         pageSettings.setVisibility(page == pageSettings ? View.VISIBLE : View.GONE);
         if (page == pageTalk) refreshQuick();
         if (page == pageEvents) refreshEvents();
@@ -1874,6 +2156,7 @@ public class MainActivity extends Activity implements TalkService.UiListener {
             scanFactoryNow();
             maybeAskLibraryBackup();
         }
+        if (page == pageMusic) refreshMusicPage();
         if (page == pageSettings) refreshSettings();
     }
 

@@ -71,8 +71,8 @@ if ($LASTEXITCODE -ne 0) { throw "签名校验失败" }
 if (-not (Test-Path $signedAscii)) { throw "签名后未生成 APK" }
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-$finalName = "talker-3.13.7.apk"
+$finalName = "talker-3.14.1.apk"
 Copy-Item $signedAscii (Join-Path $OutDir $finalName) -Force
 Copy-Item $signedAscii (Join-Path $Root $finalName) -Force
-Copy-Item $signedAscii "C:\Users\zhens\Desktop\车机\喊话器-3.13.7.apk" -Force
-Write-Host "完成：C:\Users\zhens\Desktop\车机\喊话器-3.13.7.apk"
+Copy-Item $signedAscii "C:\Users\zhens\Desktop\车机\喊话器-3.14.1.apk" -Force
+Write-Host "完成：C:\Users\zhens\Desktop\车机\喊话器-3.14.1.apk"

@@ -5,6 +5,7 @@ import android.util.Log;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.net.Inet4Address;
 import java.net.InetAddress;
@@ -23,6 +24,7 @@ import java.util.Locale;
 final class UploadHttp {
     interface Host {
         SoundCatalog catalog();
+        MusicStore music();
         File uploadDir();
         File cacheDir();
         String freeSpaceText();
@@ -35,7 +37,10 @@ final class UploadHttp {
     }
 
     static final int[] PORTS = {80, 8080, 8888, 58888, 18080, 28080};
-    private static final int MAX_UPLOAD = 20 * 1024 * 1024;
+    private static final int MAX_SOUND = 20 * 1024 * 1024;
+    private static final int MAX_MUSIC = MusicStore.MAX_IMPORT_BYTES;
+    private static final long SOUND_ASK_MS = 60000L;
+    private static final long SOUND_MAX_MS = 120000L;
 
     private final Host host;
     private volatile boolean running;
@@ -237,36 +242,11 @@ final class UploadHttp {
                 return;
             }
             if (first.startsWith("POST /upload")) {
-                if (contentLength <= 0 || contentLength > MAX_UPLOAD) {
-                    respond(out, 400, "text/plain; charset=utf-8", "文件为空或超过 20MB".getBytes("UTF-8"));
-                    return;
-                }
-                byte[] body = readExactly(in, contentLength);
-                if (body == null) {
-                    respond(out, 400, "text/plain; charset=utf-8", "上传中断".getBytes("UTF-8"));
-                    return;
-                }
-                String name = queryParam(first, "name");
-                byte[] fileBytes = body;
-                if (contentType.toLowerCase(Locale.US).contains("multipart/form-data")) {
-                    Multipart part = parseMultipart(contentType, body);
-                    if (part == null) {
-                        respond(out, 400, "text/plain; charset=utf-8", "没有找到上传文件".getBytes("UTF-8"));
-                        return;
-                    }
-                    fileBytes = part.data;
-                    if (name == null || name.isEmpty()) name = part.filename;
-                }
-                File dir = host.uploadDir();
-                host.catalog().ensurePublicDirs();
-                if (dir == null || (!dir.exists() && !dir.mkdirs())) {
-                    respond(out, 400, "text/plain; charset=utf-8", "无法写入 SD 卡 talker/upload 目录".getBytes("UTF-8"));
-                    return;
-                }
-                File saved = host.catalog().importAudio(dir, fileBytes, name, host.cacheDir());
-                String msg = "OK 已保存为 " + saved.getName() + " ，可在音效库中使用";
-                host.onImported(msg);
-                respond(out, 200, "text/plain; charset=utf-8", msg.getBytes("UTF-8"));
+                handleUpload(first, contentLength, contentType, in, out);
+                return;
+            }
+            if (first.startsWith("POST /move")) {
+                handleMove(first, out);
                 return;
             }
             respond(out, 404, "text/plain; charset=utf-8", "未找到".getBytes("UTF-8"));
@@ -282,6 +262,176 @@ final class UploadHttp {
         }
     }
 
+    private void handleUpload(String first, int contentLength, String contentType,
+                              BufferedInputStream in, OutputStream out) throws Exception {
+        if (contentLength <= 0 || contentLength > MAX_MUSIC) {
+            respond(out, 400, "text/plain; charset=utf-8", "文件为空或超过 30MB".getBytes("UTF-8"));
+            return;
+        }
+        byte[] body = readExactly(in, contentLength);
+        if (body == null) {
+            respond(out, 400, "text/plain; charset=utf-8", "上传中断".getBytes("UTF-8"));
+            return;
+        }
+        String name = queryParam(first, "name");
+        byte[] fileBytes = body;
+        if (contentType.toLowerCase(Locale.US).contains("multipart/form-data")) {
+            Multipart part = parseMultipart(contentType, body);
+            if (part == null) {
+                respond(out, 400, "text/plain; charset=utf-8", "没有找到上传文件".getBytes("UTF-8"));
+                return;
+            }
+            fileBytes = part.data;
+            if (name == null || name.isEmpty()) name = part.filename;
+        }
+        if (fileBytes == null || fileBytes.length < 16) {
+            respond(out, 400, "text/plain; charset=utf-8", "文件为空".getBytes("UTF-8"));
+            return;
+        }
+        String kind = queryParam(first, "kind");
+        if (!"music".equals(kind)) kind = "sound";
+        boolean confirmed = "1".equals(queryParam(first, "confirm"));
+        long durationMs = probeUpload(fileBytes, name);
+        String reason = "";
+        if ("sound".equals(kind) && fileBytes.length > MAX_SOUND) {
+            if (durationMs > 0 && durationMs <= SOUND_ASK_MS) {
+                respond(out, 400, "text/plain; charset=utf-8", "音效最大 20MB。若是歌曲，请先选音乐再上传".getBytes("UTF-8"));
+                return;
+            }
+            kind = "music";
+            reason = "文件超过 20MB，已存到音乐库";
+        }
+        if ("sound".equals(kind) && durationMs > SOUND_MAX_MS) {
+            kind = "music";
+            reason = "超过 2 分钟，音效库留不住整段，已存到音乐库";
+        } else if ("sound".equals(kind) && durationMs > SOUND_ASK_MS && !confirmed) {
+            String json = "{\"ok\":false,\"needConfirm\":true,\"durationMs\":" + durationMs
+                    + ",\"message\":\"这段超过 1 分钟，要放到音乐库吗？\"}";
+            respond(out, 409, "application/json; charset=utf-8", json.getBytes("UTF-8"));
+            return;
+        }
+        File saved;
+        if ("music".equals(kind)) {
+            if (fileBytes.length > MAX_MUSIC) {
+                respond(out, 400, "text/plain; charset=utf-8", "音乐最大 30MB".getBytes("UTF-8"));
+                return;
+            }
+            host.music().ensureDirs();
+            saved = host.music().importBytes(fileBytes, name);
+        } else {
+            if (fileBytes.length > MAX_SOUND) {
+                respond(out, 400, "text/plain; charset=utf-8", "音效最大 20MB".getBytes("UTF-8"));
+                return;
+            }
+            File dir = host.uploadDir();
+            host.catalog().ensurePublicDirs();
+            if (dir == null || (!dir.exists() && !dir.mkdirs())) {
+                respond(out, 400, "text/plain; charset=utf-8", "无法写入 SD 卡 talker/upload 目录".getBytes("UTF-8"));
+                return;
+            }
+            saved = host.catalog().importAudio(dir, fileBytes, name, host.cacheDir());
+        }
+        String lib = "music".equals(kind) ? "音乐库" : "音效库";
+        String msg = "已保存到" + lib + "：" + saved.getName();
+        if (!reason.isEmpty()) msg = msg + "。" + reason;
+        host.onImported(msg);
+        String json = "{\"ok\":true,\"kind\":\"" + kind + "\",\"name\":\"" + escJson(saved.getName())
+                + "\",\"durationMs\":" + durationMs + ",\"message\":\"" + escJson(msg) + "\"}";
+        respond(out, 200, "application/json; charset=utf-8", json.getBytes("UTF-8"));
+    }
+
+    private void handleMove(String first, OutputStream out) throws Exception {
+        String from = queryParam(first, "from");
+        String file = safeFileName(queryParam(first, "file"));
+        if (file.isEmpty()) {
+            respond(out, 400, "text/plain; charset=utf-8", "缺少文件名".getBytes("UTF-8"));
+            return;
+        }
+        if ("sound".equals(from)) {
+            File src = new File(host.uploadDir(), file);
+            if (!src.isFile()) {
+                respond(out, 404, "text/plain; charset=utf-8", "音效不存在".getBytes("UTF-8"));
+                return;
+            }
+            byte[] data = SoundCatalog.readFile(src);
+            host.music().ensureDirs();
+            File dest = host.music().importBytes(data, src.getName());
+            if (!src.delete()) {
+                dest.delete();
+                throw new Exception("音效已复制到音乐库，但原文件删除失败");
+            }
+            host.catalog().reload();
+            String msg = "已从音效库改到音乐库：" + dest.getName();
+            host.onImported(msg);
+            respond(out, 200, "application/json; charset=utf-8",
+                    ("{\"ok\":true,\"kind\":\"music\",\"name\":\"" + escJson(dest.getName())
+                            + "\",\"message\":\"" + escJson(msg) + "\"}").getBytes("UTF-8"));
+            return;
+        }
+        if ("music".equals(from)) {
+            MusicStore.Track track = null;
+            for (MusicStore.Track t : host.music().list()) {
+                if (t.file.getName().equals(file)) {
+                    track = t;
+                    break;
+                }
+            }
+            if (track == null) {
+                respond(out, 404, "text/plain; charset=utf-8", "歌曲不存在".getBytes("UTF-8"));
+                return;
+            }
+            byte[] data = SoundCatalog.readFile(track.file);
+            File dir = host.uploadDir();
+            host.catalog().ensurePublicDirs();
+            File dest = host.catalog().importAudio(dir, data, track.file.getName(), host.cacheDir());
+            host.music().delete(track);
+            String msg = "已从音乐库改到音效库：" + dest.getName();
+            if (track.durationMs > SOUND_MAX_MS) msg = msg + "。音效最长保留 120 秒，超出部分已截掉";
+            host.onImported(msg);
+            respond(out, 200, "application/json; charset=utf-8",
+                    ("{\"ok\":true,\"kind\":\"sound\",\"name\":\"" + escJson(dest.getName())
+                            + "\",\"message\":\"" + escJson(msg) + "\"}").getBytes("UTF-8"));
+            return;
+        }
+        respond(out, 400, "text/plain; charset=utf-8", "无法识别原来的分类".getBytes("UTF-8"));
+    }
+
+    private long probeUpload(byte[] data, String name) {
+        File cache = host.cacheDir();
+        if (cache != null && !cache.exists()) cache.mkdirs();
+        String ext = ".bin";
+        if (name != null) {
+            String n = name.toLowerCase(Locale.US);
+            if (n.endsWith(".wav")) ext = ".wav";
+            else if (n.endsWith(".mp3")) ext = ".mp3";
+        } else if (Wav.isWav(data)) {
+            ext = ".wav";
+        } else if (Mp3.looksLikeMp3(name, data)) {
+            ext = ".mp3";
+        }
+        File tmp = null;
+        try {
+            tmp = File.createTempFile("upload", ext, cache);
+            FileOutputStream fos = new FileOutputStream(tmp);
+            fos.write(data);
+            fos.close();
+            return host.music().probeDuration(tmp);
+        } catch (Exception e) {
+            return 0L;
+        } finally {
+            if (tmp != null) tmp.delete();
+        }
+    }
+
+    private static String safeFileName(String name) {
+        if (name == null) return "";
+        String n = name.trim().replace("\\", "/");
+        int slash = n.lastIndexOf('/');
+        if (slash >= 0) n = n.substring(slash + 1);
+        if (n.contains("..") || n.isEmpty()) return "";
+        return n;
+    }
+
     private static boolean isGet(String first, String path) {
         if (first == null) return false;
         if (first.equals("GET " + path + " HTTP/1.1") || first.equals("GET " + path + " HTTP/1.0")) return true;
@@ -290,27 +440,28 @@ final class UploadHttp {
 
     private String pageHtml() {
         String free = esc(host.freeSpaceText());
-        StringBuilder list = new StringBuilder();
-        for (SoundCatalog.Sound s : host.catalog().all()) {
-            list.append("<li>").append(esc(s.group)).append(" · ").append(esc(s.name)).append("</li>");
-        }
-        if (list.length() == 0) list.append("<li>当前还没有音效</li>");
         return "<!doctype html><html><head><meta charset='utf-8'>"
                 + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-                + "<title>喊话器 · 上传音效</title>"
+                + "<title>喊话器 · 上传音效和音乐</title>"
                 + commonCss()
                 + "</head><body>"
                 + headerHtml("喊话器 文件传输")
                 + "<div class='wrap'>"
                 + "<div class='space'>设备可用空间: <span id='free'>" + free + "</span></div>"
+                + "<div class='kinds'>"
+                + "<button type='button' id='kindSound' class='on'>上传到音效库</button>"
+                + "<button type='button' id='kindMusic'>上传到音乐库</button>"
+                + "</div>"
                 + "<div class='card' id='drop'>"
                 + "<input type='file' id='file' accept='.wav,.mp3,audio/*' multiple hidden>"
                 + "<button type='button' id='pick'>上传文件</button>"
                 + "<p class='hint'>点击上传，或者拖拽文件到这里</p>"
-                + "<p class='sub'>支持 WAV / MP3。MP3 会自动转成 WAV，并保存到 SD 卡 talker/upload。</p>"
+                + "<p class='sub' id='kindHint'>默认保存到音效库。音效最大 20MB，最长保留 120 秒。超过 2 分钟会自动改存音乐库；1 到 2 分钟会先问你。</p>"
                 + "<pre id='msg'>就绪</pre>"
                 + "</div>"
-                + "<div class='listbox'><h3>当前音效</h3><ul id='sounds'>" + list + "</ul></div>"
+                + "<div class='listbox'><h3>刚上传</h3><ul id='recent'><li>还没有新上传</li></ul></div>"
+                + "<div class='listbox'><h3>当前音效</h3><ul id='sounds'><li>正在读取…</li></ul></div>"
+                + "<div class='listbox'><h3>当前音乐</h3><ul id='music'><li>正在读取…</li></ul></div>"
                 + "<p class='debug'><a href='/debug'>调试</a></p>"
                 + "</div>"
                 + footerHtml()
@@ -318,27 +469,73 @@ final class UploadHttp {
                 + "var drop=document.getElementById('drop');"
                 + "var file=document.getElementById('file');"
                 + "var msg=document.getElementById('msg');"
+                + "var kind='sound';"
+                + "var recent=[];"
                 + "function setMsg(t){msg.textContent=t;}"
+                + "function setKind(k){kind=k;"
+                + "document.getElementById('kindSound').className=k==='sound'?'on':'';"
+                + "document.getElementById('kindMusic').className=k==='music'?'on':'';"
+                + "document.getElementById('kindHint').textContent=k==='music'"
+                + "?'将保存到音乐库，保留整首。音乐最大 30MB。'"
+                + ":'默认保存到音效库。音效最大 20MB，最长保留 120 秒。超过 2 分钟会自动改存音乐库；1 到 2 分钟会先问你。';}"
                 + "function refreshSpace(){fetch('/space').then(function(r){return r.json();}).then(function(j){"
                 + "if(j&&j.free)document.getElementById('free').textContent=j.free;}).catch(function(){});}"
+                + "function addMove(li,from,file){var b=document.createElement('button');b.type='button';b.className='move';"
+                + "b.textContent=from==='sound'?'改到音乐库':'改到音效库';"
+                + "b.onclick=function(){moveItem(from,file);};li.appendChild(b);}"
+                + "function fillList(id,arr,empty,from){var ul=document.getElementById(id);ul.innerHTML='';"
+                + "if(!arr||!arr.length){ul.innerHTML='<li>'+empty+'</li>';return;}"
+                + "for(var i=0;i<arr.length;i++){var it=arr[i];var li=document.createElement('li');"
+                + "li.appendChild(document.createTextNode((it.group?it.group+' · ':'')+(it.name||'')+(it.duration?(' · '+it.duration):'')));"
+                + "if(it.movable&&it.file)addMove(li,from,it.file);ul.appendChild(li);}}"
                 + "function refreshList(){fetch('/list').then(function(r){return r.json();}).then(function(j){"
-                + "var ul=document.getElementById('sounds');ul.innerHTML='';"
-                + "var arr=(j&&j.sounds)||[];if(!arr.length){ul.innerHTML='<li>当前还没有音效</li>';return;}"
-                + "for(var i=0;i<arr.length;i++){var li=document.createElement('li');"
-                + "li.textContent=(arr[i].group||'')+' · '+(arr[i].name||'');ul.appendChild(li);}"
+                + "fillList('sounds',j&&j.sounds,'当前还没有音效','sound');"
+                + "fillList('music',j&&j.music,'当前还没有音乐','music');"
                 + "}).catch(function(){});}"
-                + "function uploadOne(f){return fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',"
+                + "function renderRecent(){var ul=document.getElementById('recent');ul.innerHTML='';"
+                + "if(!recent.length){ul.innerHTML='<li>还没有新上传</li>';return;}"
+                + "for(var i=0;i<recent.length;i++){var it=recent[i];var li=document.createElement('li');"
+                + "li.appendChild(document.createTextNode((it.kind==='music'?'音乐库':'音效库')+' · '+(it.name||'')+' · '+(it.message||'')));"
+                + "if(it.name)addMove(li,it.kind,it.name);ul.appendChild(li);}}"
+                + "function moveItem(from,file){setMsg('正在改到另一边…');"
+                + "fetch('/move?from='+encodeURIComponent(from)+'&file='+encodeURIComponent(file),{method:'POST'})"
+                + ".then(function(r){return r.json().then(function(j){if(!r.ok||!j||!j.ok)throw new Error((j&&j.message)||('HTTP '+r.status));return j;});})"
+                + ".then(function(j){setMsg(j.message||'已改分类');"
+                + "for(var i=0;i<recent.length;i++){if(recent[i].name===file){recent[i].kind=j.kind;recent[i].name=j.name;recent[i].message=j.message;}}"
+                + "renderRecent();refreshList();refreshSpace();})"
+                + ".catch(function(e){setMsg('失败：'+(e&&e.message?e.message:e));});}"
+                + "function probeDuration(f){return new Promise(function(resolve){"
+                + "var url=URL.createObjectURL(f);var a=new Audio();a.preload='metadata';"
+                + "var done=false;function finish(v){if(done)return;done=true;try{URL.revokeObjectURL(url);}catch(e){}resolve(v||0);}"
+                + "a.onloadedmetadata=function(){finish(isFinite(a.duration)?Math.round(a.duration*1000):0);};"
+                + "a.onerror=function(){finish(0);};setTimeout(function(){finish(0);},4000);a.src=url;});}"
+                + "function uploadOne(f,useKind,confirm){return fetch('/upload?name='+encodeURIComponent(f.name)"
+                + "+'&kind='+encodeURIComponent(useKind)+(confirm?'&confirm=1':''),{method:'POST',"
                 + "headers:{'Content-Type':'application/octet-stream'},body:f}).then(function(r){"
-                + "return r.text().then(function(t){if(!r.ok)throw new Error(t||('HTTP '+r.status));return t;});});}"
+                + "return r.text().then(function(t){var j=null;try{j=JSON.parse(t);}catch(e){}"
+                + "if(r.status===409&&j&&j.needConfirm){var err=new Error(j.message||'需要确认');err.needConfirm=true;throw err;}"
+                + "if(!r.ok)throw new Error((j&&j.message)||t||('HTTP '+r.status));return j||{ok:true,message:t,kind:useKind,name:f.name};});});}"
                 + "function uploadFiles(files){if(!files||!files.length){setMsg('请先选择文件');return;}"
-                + "var i=0;function next(){if(i>=files.length){setMsg('全部上传完成');refreshSpace();refreshList();return;}"
-                + "var f=files[i++];setMsg('正在上传 '+f.name+' （'+i+'/'+files.length+'）');"
-                + "uploadOne(f).then(next).catch(function(e){setMsg('失败：'+(e&&e.message?e.message:e));});}next();}"
+                + "var i=0;function next(){if(i>=files.length){setMsg('全部上传完成');refreshSpace();refreshList();renderRecent();return;}"
+                + "var f=files[i++];setMsg('正在检查 '+f.name+' （'+i+'/'+files.length+'）');"
+                + "probeDuration(f).then(function(dur){var useKind=kind;var confirm=false;"
+                + "if(useKind==='sound'&&dur>120000){useKind='music';}"
+                + "else if(useKind==='sound'&&dur>60000){"
+                + "if(window.confirm(f.name+' 超过 1 分钟，要放到音乐库吗？'))useKind='music';else confirm=true;}"
+                + "setMsg('正在上传 '+f.name+' （'+i+'/'+files.length+'）');"
+                + "return uploadOne(f,useKind,confirm).catch(function(e){"
+                + "if(e&&e.needConfirm){if(window.confirm(f.name+' 超过 1 分钟，要放到音乐库吗？'))return uploadOne(f,'music',true);"
+                + "return uploadOne(f,'sound',true);}throw e;});})"
+                + ".then(function(j){recent.unshift({kind:j.kind||kind,name:j.name||f.name,message:j.message||'已上传'});renderRecent();next();})"
+                + ".catch(function(e){setMsg('失败：'+(e&&e.message?e.message:e));});}next();}"
+                + "document.getElementById('kindSound').onclick=function(){setKind('sound');};"
+                + "document.getElementById('kindMusic').onclick=function(){setKind('music');};"
                 + "document.getElementById('pick').onclick=function(){file.click();};"
                 + "file.onchange=function(){uploadFiles(file.files);file.value='';};"
                 + "drop.ondragover=function(e){e.preventDefault();drop.classList.add('over');};"
                 + "drop.ondragleave=function(){drop.classList.remove('over');};"
                 + "drop.ondrop=function(e){e.preventDefault();drop.classList.remove('over');uploadFiles(e.dataTransfer.files);};"
+                + "refreshList();"
                 + "</script></body></html>";
     }
 
@@ -398,23 +595,43 @@ final class UploadHttp {
                 + "box-shadow:0 8px 24px rgba(0,0,0,.08);padding:36px 20px}"
                 + ".card.over{outline:2px dashed #2f6fdb;background:#f3f8ff}"
                 + "#pick{background:#22c55e;color:#fff;border:0;border-radius:6px;font-size:28px;padding:14px 56px;cursor:pointer}"
-                + ".hint{color:#b0b0b0;font-size:20px;margin:16px 0 6px}.sub{color:#9a9a9a;margin:0 0 12px}"
-                + "pre{margin:8px 0 0;color:#666;background:transparent;min-height:24px}"
+                + ".hint{color:#b0b0b0;font-size:20px;margin:16px 0 6px}.sub{color:#9a9a9a;margin:0 0 12px;text-align:center}"
+                + "pre{margin:8px 0 0;color:#666;background:transparent;min-height:24px;white-space:pre-wrap}"
+                + ".kinds{display:flex;gap:12px;margin:0 0 14px}"
+                + ".kinds button{flex:1;border:0;border-radius:8px;padding:14px 10px;font-size:20px;cursor:pointer;background:#d9e2ef;color:#234}"
+                + ".kinds button.on{background:#2f6fdb;color:#fff}"
                 + ".listbox{margin-top:22px;background:#fff;border-radius:10px;padding:16px 18px;box-shadow:0 2px 10px rgba(0,0,0,.04)}"
                 + ".listbox h3{margin:0 0 8px}.listbox ul{margin:0;padding-left:20px;line-height:1.8}"
+                + ".move{margin-left:10px;border:0;border-radius:6px;background:#2f6fdb;color:#fff;padding:4px 10px;cursor:pointer}"
                 + ".debug,.tools{text-align:center;margin-top:22px}.debug a,.tools a,.foot a{color:#2f6fdb;text-decoration:none}"
                 + ".foot{position:fixed;left:0;right:0;bottom:0;text-align:center;padding:14px;color:#2f6fdb;background:#f2f2f2}"
                 + "</style>";
     }
 
     private String listJson() {
+        host.catalog().reload();
         StringBuilder sb = new StringBuilder("{\"sounds\":[");
         boolean first = true;
         for (SoundCatalog.Sound s : host.catalog().all()) {
             if (!first) sb.append(',');
             first = false;
+            String file = "";
+            if (s.local && s.id != null) {
+                file = new File(s.id).getName();
+            }
             sb.append("{\"name\":\"").append(escJson(s.name)).append("\",\"group\":\"")
-                    .append(escJson(s.group)).append("\"}");
+                    .append(escJson(s.group)).append("\",\"file\":\"").append(escJson(file))
+                    .append("\",\"movable\":").append(s.local).append('}');
+        }
+        sb.append("],\"music\":[");
+        first = true;
+        for (MusicStore.Track t : host.music().list()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append("{\"name\":\"").append(escJson(t.name)).append("\",\"file\":\"")
+                    .append(escJson(t.file.getName())).append("\",\"duration\":\"")
+                    .append(escJson(t.durationMs > 0 ? Wav.clock(t.durationMs) : ""))
+                    .append("\",\"movable\":true}");
         }
         sb.append("]}");
         return sb.toString();
@@ -525,7 +742,7 @@ final class UploadHttp {
     }
 
     private static void respond(OutputStream out, int code, String type, byte[] body) throws Exception {
-        String reason = code == 200 ? "OK" : (code == 404 ? "Not Found" : "Bad Request");
+        String reason = code == 200 ? "OK" : (code == 404 ? "Not Found" : (code == 409 ? "Conflict" : "Bad Request"));
         String hdr = "HTTP/1.0 " + code + " " + reason + "\r\nContent-Type: " + type
                 + "\r\nContent-Length: " + body.length + "\r\nConnection: close\r\n\r\n";
         out.write(hdr.getBytes("US-ASCII"));

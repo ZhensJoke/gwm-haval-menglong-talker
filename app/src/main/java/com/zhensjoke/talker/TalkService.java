@@ -36,6 +36,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
         void onLog(String line);
         void onLibraryChanged();
         void onConnect(boolean ok);
+        void onMusicChanged();
     }
 
     static volatile TalkService inst;
@@ -55,6 +56,21 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
     private String uploadStartNote = "";
     private SoundCatalog catalog;
     private EventSounds events;
+    private MusicStore music;
+    private volatile File currentWavFile;
+    private final AtomicLong musicSeq = new AtomicLong();
+    private volatile boolean musicPlaying;
+    private volatile boolean musicPaused;
+    private volatile boolean musicLoading;
+    private volatile boolean musicCabin;
+    private volatile String musicPath = "";
+    private volatile String musicName = "";
+    private volatile String musicHint = "";
+    private volatile int musicDurationMs;
+    private volatile int musicOffsetMs;
+    private volatile int musicPauseMs;
+    private volatile long musicStartWall;
+    private Runnable musicTick;
     private volatile String factoryStatus = "尚未读取原厂音效";
     private volatile java.util.List<FactorySounds.Item> factoryItems = FactorySounds.empty();
     private final java.util.concurrent.atomic.AtomicBoolean factoryBusy = new java.util.concurrent.atomic.AtomicBoolean();
@@ -122,6 +138,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
         qnx = new QnxPlayer(sp);
         catalog = new SoundCatalog(this);
         events = new EventSounds(this);
+        music = new MusicStore();
         applyMigratedKeys(catalog.takeMigratedKeys());
         startForegroundNotification();
         startHttp();
@@ -185,6 +202,21 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
                 setLockSound(intent.getStringExtra("key"), intent.getStringExtra("label"));
             } else if ("RESTORE_LOCK".equals(act)) {
                 restoreLockSound();
+            } else if ("MUSIC_PLAY".equals(act)) {
+                playMusic(intent.getStringExtra("path"), intent.getIntExtra("offset", 0),
+                        intent.getBooleanExtra("cabin", false));
+            } else if ("MUSIC_TOGGLE".equals(act)) {
+                toggleMusic();
+            } else if ("MUSIC_STOP".equals(act)) {
+                stopMusic("手动停止歌曲");
+            } else if ("MUSIC_NEXT".equals(act)) {
+                skipMusic(1);
+            } else if ("MUSIC_PREV".equals(act)) {
+                skipMusic(-1);
+            } else if ("MUSIC_SEEK".equals(act)) {
+                seekMusic(intent.getIntExtra("offset", 0));
+            } else if ("MUSIC_RELOAD".equals(act)) {
+                notifyMusic();
             }
         }
         return START_STICKY;
@@ -194,6 +226,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
     public void onDestroy() {
         running = false;
         inst = null;
+        haltMusic("服务停止", false);
         hideBall();
         AppLog.clear();
         if (http != null) http.stop();
@@ -212,7 +245,12 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
 
     @Override
     public byte[] currentWav() {
-        return currentWav;
+        return currentWavFile != null ? null : currentWav;
+    }
+
+    @Override
+    public File currentWavFile() {
+        return currentWavFile;
     }
 
     boolean beginRecord() {
@@ -220,6 +258,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
             ui.post(this::beginRecord);
             return true;
         }
+        if (musicBusy()) haltMusic("开始喊话", true);
         if (playing) stopPlay("播放中重新开录");
         if (recorder != null) return true;
         if (Build.VERSION.SDK_INT >= 23 && checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != 0) {
@@ -280,6 +319,8 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
     }
 
     void playOut(byte[] wav) {
+        if (musicBusy()) haltMusic("开始车外播放", true);
+        currentWavFile = null;
         currentWav = wav;
         long seq = talkSeq.incrementAndGet();
         playing = true;
@@ -307,6 +348,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
     }
 
     void stopPlay(String reason) {
+        if (musicBusy()) haltMusic(reason == null ? "停止播放" : reason, true);
         talkSeq.incrementAndGet();
         playing = false;
         log("停止播放：" + reason);
@@ -478,11 +520,13 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
                 return;
             }
             if (cabin) {
+                if (musicBusy()) haltMusic("开始车内试听", true);
                 stopInPlayer();
                 if (playing) stopPlay("开始车内试听");
                 playInBytes(wav);
                 log("正在车内试听：" + name);
             } else {
+                if (musicBusy()) haltMusic("开始车外试听", true);
                 stopInPlayer();
                 playOut(wav);
                 log("正在车外试听：" + name + "（会从车外喇叭播出）");
@@ -494,6 +538,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
 
     void stopPreview(String reason) {
         stopInPlayer();
+        if (musicBusy() && musicCabin) haltMusic(reason == null ? "停止试听" : reason, true);
         if (playing) stopPlay(reason == null ? "停止试听" : reason);
     }
 
@@ -506,6 +551,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
         final String name = label == null || label.isEmpty() ? "常用声音" : label;
         final String playKey = key;
         catalog.reload();
+        if (musicBusy()) haltMusic("播放常用声音", true);
         stopInPlayer();
         io.execute(() -> {
             try {
@@ -576,6 +622,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
     }
 
     private void playOutTimes(byte[] wav, int times, String name) {
+        currentWavFile = null;
         currentWav = wav;
         long seq = talkSeq.incrementAndGet();
         playing = true;
@@ -769,6 +816,314 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
         });
     }
 
+    boolean musicBusy() {
+        return musicPlaying || musicLoading || musicPaused;
+    }
+
+    String musicPath() { return musicPath == null ? "" : musicPath; }
+    String musicName() { return musicName == null ? "" : musicName; }
+    String musicHint() { return musicHint == null ? "" : musicHint; }
+    boolean musicPlaying() { return musicPlaying; }
+    boolean musicPaused() { return musicPaused; }
+    boolean musicLoading() { return musicLoading; }
+    boolean musicCabin() { return musicCabin; }
+    int musicDurationMs() { return musicDurationMs; }
+
+    int musicPositionMs() {
+        if (musicCabin && inPlayer != null && musicPlaying) {
+            try { return inPlayer.getCurrentPosition(); } catch (Exception ignored) {}
+        }
+        if (!musicPlaying) return musicPauseMs;
+        long pos = musicOffsetMs + (System.currentTimeMillis() - musicStartWall);
+        if (musicDurationMs > 0 && pos > musicDurationMs) pos = musicDurationMs;
+        return (int) Math.max(0L, pos);
+    }
+
+    void playMusic(String path, int offsetMs, boolean cabin) {
+        if (music == null) music = new MusicStore();
+        MusicStore.Track track = music.find(path);
+        if (track == null) {
+            log("歌曲不存在");
+            musicHint = "歌曲不存在";
+            notifyMusic();
+            return;
+        }
+        if (playing) stopPlay("开始播放歌曲");
+        stopInPlayer();
+        if (recording) finishRecord(false);
+        boolean stopOldWave = musicPlaying && !musicCabin;
+        stopMusicTick();
+        final long seq = musicSeq.incrementAndGet();
+        if (stopOldWave) io.execute(qnx::stopWave);
+        musicPath = track.path();
+        musicName = track.name;
+        musicCabin = cabin;
+        musicPaused = false;
+        musicPlaying = false;
+        musicLoading = true;
+        musicOffsetMs = Math.max(0, offsetMs);
+        musicPauseMs = musicOffsetMs;
+        musicDurationMs = (int) Math.max(0L, track.durationMs);
+        musicHint = cabin ? "准备车内试听…" : "准备车外播放…";
+        notifyMusic();
+        holdMusicLock();
+        io.execute(() -> prepareAndStartMusic(seq, track, musicOffsetMs, cabin));
+    }
+
+    void toggleMusic() {
+        if (musicLoading) {
+            stopMusic("取消准备");
+            return;
+        }
+        if (musicPlaying) {
+            pauseMusic();
+            return;
+        }
+        if (musicPaused && musicPath != null && !musicPath.isEmpty()) {
+            playMusic(musicPath, musicPauseMs, musicCabin);
+            return;
+        }
+        java.util.List<MusicStore.Track> tracks = music.list();
+        if (tracks.isEmpty()) {
+            log("还没有导入歌曲");
+            return;
+        }
+        playMusic(tracks.get(0).path(), 0, false);
+    }
+
+    void pauseMusic() {
+        if (!musicPlaying && !musicLoading) return;
+        int pos = musicPositionMs();
+        boolean cabin = musicCabin;
+        musicSeq.incrementAndGet();
+        stopMusicTick();
+        musicPlaying = false;
+        musicLoading = false;
+        musicPaused = true;
+        musicPauseMs = pos;
+        musicHint = "已暂停";
+        currentWavFile = null;
+        if (cabin) stopInPlayer();
+        else io.execute(qnx::stopWave);
+        releaseMusicLockIfIdle();
+        log("歌曲已暂停：" + musicName + " " + Wav.clock(pos));
+        notifyMusic();
+    }
+
+    void stopMusic(String reason) {
+        haltMusic(reason, true);
+    }
+
+    void seekMusic(int offsetMs) {
+        if (musicPath == null || musicPath.isEmpty()) return;
+        int dur = musicDurationMs;
+        int pos = Math.max(0, offsetMs);
+        if (dur > 400) pos = Math.min(pos, dur - 200);
+        if (musicPaused && !musicPlaying && !musicLoading) {
+            musicPauseMs = pos;
+            musicOffsetMs = pos;
+            musicHint = "已暂停";
+            notifyMusic();
+            return;
+        }
+        playMusic(musicPath, pos, musicCabin);
+    }
+
+    void skipMusic(int dir) {
+        java.util.List<MusicStore.Track> tracks = music.list();
+        if (tracks.isEmpty()) return;
+        if (dir < 0 && musicPositionMs() > 3000) {
+            playMusic(musicPath, 0, musicCabin);
+            return;
+        }
+        int ix = music.indexOf(musicPath);
+        if (ix < 0) ix = 0;
+        else {
+            ix += dir;
+            if (ix < 0) ix = tracks.size() - 1;
+            if (ix >= tracks.size()) ix = 0;
+        }
+        playMusic(tracks.get(ix).path(), 0, musicCabin);
+    }
+
+    private void prepareAndStartMusic(long seq, MusicStore.Track track, int offsetMs, boolean cabin) {
+        try {
+            if (seq != musicSeq.get()) return;
+            ui.post(() -> {
+                if (seq != musicSeq.get()) return;
+                musicHint = "正在解码…";
+                notifyMusic();
+            });
+            File wav = music.prepareWav(track);
+            if (seq != musicSeq.get()) return;
+            long dur = Wav.durationMs(wav);
+            if (dur <= 0) dur = track.durationMs;
+            musicDurationMs = (int) Math.max(0L, dur);
+            int start = offsetMs;
+            if (musicDurationMs > 400) start = Math.min(start, musicDurationMs - 200);
+            File play = music.playFile();
+            Wav.writePlayFile(wav, play, start, Prefs.talkVol(sp));
+            if (seq != musicSeq.get()) return;
+            final int startedAt = start;
+            if (cabin) {
+                ui.post(() -> startCabinMusic(seq, play, startedAt));
+                return;
+            }
+            currentWavFile = play;
+            currentWav = null;
+            ui.post(() -> {
+                if (seq != musicSeq.get()) return;
+                musicHint = "正在传到车外…";
+                notifyMusic();
+            });
+            boolean ok = qnx.playMusic(play, httpPort, 100, seq, s -> s == musicSeq.get());
+            ui.post(() -> {
+                if (seq != musicSeq.get()) return;
+                musicLoading = false;
+                if (!ok) {
+                    musicPlaying = false;
+                    musicPaused = false;
+                    currentWavFile = null;
+                    musicHint = "车外播放失败";
+                    releaseMusicLockIfIdle();
+                    log("歌曲车外播放失败：" + track.name);
+                    notifyMusic();
+                    return;
+                }
+                musicPlaying = true;
+                musicPaused = false;
+                musicOffsetMs = startedAt;
+                musicPauseMs = startedAt;
+                musicStartWall = System.currentTimeMillis();
+                musicHint = "正在车外播放";
+                log("歌曲已从车外播出：" + track.name + " 从 " + Wav.clock(startedAt));
+                startMusicTick();
+                notifyMusic();
+            });
+        } catch (Exception e) {
+            ui.post(() -> {
+                if (seq != musicSeq.get()) return;
+                musicLoading = false;
+                musicPlaying = false;
+                musicPaused = false;
+                currentWavFile = null;
+                musicHint = e.getMessage() == null ? "播放失败" : e.getMessage();
+                releaseMusicLockIfIdle();
+                log("歌曲播放失败：" + musicHint);
+                notifyMusic();
+            });
+        }
+    }
+
+    private void startCabinMusic(long seq, File play, int startedAt) {
+        if (seq != musicSeq.get()) return;
+        try {
+            stopInPlayer();
+            inPlayer = new MediaPlayer();
+            inPlayer.setDataSource(play.getAbsolutePath());
+            inPlayer.setOnCompletionListener(mp -> {
+                if (seq == musicSeq.get()) onMusicEnded();
+            });
+            inPlayer.prepare();
+            if (startedAt > 0) inPlayer.seekTo(startedAt);
+            inPlayer.start();
+            musicLoading = false;
+            musicPlaying = true;
+            musicPaused = false;
+            musicOffsetMs = startedAt;
+            musicPauseMs = startedAt;
+            musicStartWall = System.currentTimeMillis();
+            musicHint = "正在车内试听";
+            log("正在车内试听歌曲：" + musicName);
+            startMusicTick();
+            notifyMusic();
+        } catch (Exception e) {
+            musicLoading = false;
+            musicPlaying = false;
+            musicHint = "车内试听失败";
+            releaseMusicLockIfIdle();
+            log("歌曲车内试听失败：" + e.getMessage());
+            notifyMusic();
+        }
+    }
+
+    private void startMusicTick() {
+        stopMusicTick();
+        musicTick = new Runnable() {
+            @Override public void run() {
+                if (!musicPlaying) return;
+                notifyMusic();
+                int pos = musicPositionMs();
+                int dur = musicDurationMs;
+                if (!musicCabin && dur > 0 && pos >= dur - 150) {
+                    onMusicEnded();
+                    return;
+                }
+                ui.postDelayed(this, 300);
+            }
+        };
+        ui.postDelayed(musicTick, 300);
+    }
+
+    private void stopMusicTick() {
+        if (musicTick != null) {
+            ui.removeCallbacks(musicTick);
+            musicTick = null;
+        }
+    }
+
+    private void onMusicEnded() {
+        java.util.List<MusicStore.Track> tracks = music.list();
+        int ix = music.indexOf(musicPath);
+        boolean cabin = musicCabin;
+        if (ix >= 0 && ix + 1 < tracks.size()) {
+            playMusic(tracks.get(ix + 1).path(), 0, cabin);
+            return;
+        }
+        haltMusic("歌曲播放结束", true);
+        musicHint = "播放结束";
+        notifyMusic();
+    }
+
+    private void haltMusic(String reason, boolean stopWave) {
+        boolean wasOut = musicPlaying && !musicCabin;
+        boolean wasBusy = musicBusy();
+        musicSeq.incrementAndGet();
+        stopMusicTick();
+        musicPlaying = false;
+        musicLoading = false;
+        musicPaused = false;
+        musicPauseMs = 0;
+        musicOffsetMs = 0;
+        currentWavFile = null;
+        if (musicCabin) stopInPlayer();
+        musicCabin = false;
+        if (wasBusy) {
+            musicHint = reason == null ? "" : reason;
+            log("停止歌曲：" + (reason == null ? "" : reason));
+        }
+        if (stopWave && wasOut) io.execute(qnx::stopWave);
+        releaseMusicLockIfIdle();
+        notifyMusic();
+    }
+
+    private void holdMusicLock() {
+        if (wakeLock != null && !wakeLock.isHeld()) {
+            long hold = Math.max(120000L, musicDurationMs + 120000L);
+            wakeLock.acquire(hold);
+        }
+    }
+
+    private void releaseMusicLockIfIdle() {
+        if (recording) return;
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+    }
+
+    private void notifyMusic() {
+        UiListener l = uiListener;
+        if (l != null) ui.post(l::onMusicChanged);
+    }
+
     private void startHttp() {
         for (int p = 18100; p < 18120; p++) {
             try {
@@ -800,6 +1155,10 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
         }
         UploadHttp server = new UploadHttp(new UploadHttp.Host() {
             @Override public SoundCatalog catalog() { return catalog; }
+            @Override public MusicStore music() {
+                if (music == null) music = new MusicStore();
+                return music;
+            }
             @Override public File uploadDir() { return catalog.uploadDir(); }
             @Override public File cacheDir() { return catalog.cacheDir(); }
             @Override public String freeSpaceText() { return catalog.freeSpaceText(); }
@@ -809,7 +1168,13 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
                 ui.post(() -> {
                     log(message);
                     UiListener l = uiListener;
-                    if (l != null) l.onLibraryChanged();
+                    if (l != null) {
+                        l.onLibraryChanged();
+                        l.onMusicChanged();
+                    }
+                    if (musicPath != null && !musicPath.isEmpty() && !new File(musicPath).isFile()) {
+                        haltMusic("歌曲已移动或删除", true);
+                    }
                 });
             }
             @Override public String debugDump() { return TalkService.this.debugDump(); }
@@ -1039,6 +1404,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
                 byte[] play = withVol(wav);
                 ui.post(() -> {
                     if (cabin) {
+                        if (musicBusy()) haltMusic("开始原厂车内试听", true);
                         stopInPlayer();
                         if (playing) stopPlay("开始原厂车内试听");
                         playInBytes(play);
@@ -1052,6 +1418,7 @@ public class TalkService extends Service implements TinyHttp.Source, SwcClient.L
             } catch (Exception e) {
                 log("原厂试听失败，改走模块直接播放：" + e.getMessage());
                 if (!cabin) {
+                    if (musicBusy()) haltMusic("原厂车外试听", true);
                     boolean ok = qnx.playFactory(item.path);
                     log(ok ? "原厂" + item.name + "试听结束" : "原厂" + item.name + "试听失败");
                 }

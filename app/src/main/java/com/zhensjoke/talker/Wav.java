@@ -1,6 +1,10 @@
 package com.zhensjoke.talker;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.Charset;
 import java.util.Locale;
 
@@ -11,6 +15,24 @@ public final class Wav {
         return b != null && b.length >= 44
                 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
                 && b[8] == 'W' && b[9] == 'A' && b[10] == 'V' && b[11] == 'E';
+    }
+
+    public static byte[] header(int pcmBytes, int rate, int ch, int bits) {
+        ByteArrayOutputStream o = new ByteArrayOutputStream(44);
+        ascii(o, "RIFF");
+        le32(o, pcmBytes + 36);
+        ascii(o, "WAVE");
+        ascii(o, "fmt ");
+        le32(o, 16);
+        le16(o, 1);
+        le16(o, ch);
+        le32(o, rate);
+        le32(o, rate * ch * bits / 8);
+        le16(o, ch * bits / 8);
+        le16(o, bits);
+        ascii(o, "data");
+        le32(o, pcmBytes);
+        return o.toByteArray();
     }
 
     public static byte[] pcmToWav(byte[] pcm, int rate, int ch, int bits) {
@@ -39,6 +61,142 @@ public final class Wav {
         int bits = le16v(wav, 34);
         double sec = (wav.length - 44) / (double) Math.max(1, rate * ch * bits / 8);
         return String.format(Locale.US, "%dHz / %dch / %dbit / %.1fs / %dB", rate, ch, bits, sec, wav.length);
+    }
+
+    public static final class Info {
+        public int dataOff;
+        public int dataLen;
+        public int rate;
+        public int ch;
+        public int bits;
+
+        public long durationMs() {
+            if (rate < 1 || ch < 1 || bits < 1 || dataLen < 2) return 0L;
+            return Math.round(dataLen / (double) (rate * ch * bits / 8) * 1000.0);
+        }
+
+        public boolean playablePcm() {
+            return bits == 16 && ch >= 1 && ch <= 2 && rate >= 8000 && rate <= 192000 && dataLen >= 1024;
+        }
+    }
+
+    public static Info readInfo(File file) throws Exception {
+        if (file == null || !file.isFile() || file.length() < 44) throw new Exception("不是有效 WAV");
+        RandomAccessFile raf = new RandomAccessFile(file, "r");
+        try {
+            byte[] riff = new byte[12];
+            raf.readFully(riff);
+            if (riff[0] != 'R' || riff[1] != 'I' || riff[2] != 'F' || riff[3] != 'F'
+                    || riff[8] != 'W' || riff[9] != 'A' || riff[10] != 'V' || riff[11] != 'E') {
+                throw new Exception("不是有效 WAV");
+            }
+            Info info = new Info();
+            long pos = 12;
+            long len = raf.length();
+            while (pos + 8 <= len) {
+                raf.seek(pos);
+                byte[] chunk = new byte[8];
+                raf.readFully(chunk);
+                String id = new String(chunk, 0, 4, Charset.forName("US-ASCII"));
+                int size = le(chunk, 4);
+                if (size < 0) break;
+                if ("fmt ".equals(id) && size >= 16) {
+                    byte[] fmt = new byte[16];
+                    raf.readFully(fmt);
+                    int format = le16v(fmt, 0);
+                    info.ch = le16v(fmt, 2);
+                    info.rate = le(fmt, 4);
+                    info.bits = le16v(fmt, 14);
+                    if (format != 1) throw new Exception("只支持 PCM WAV");
+                } else if ("data".equals(id)) {
+                    info.dataOff = (int) (pos + 8);
+                    info.dataLen = (int) Math.min(size, len - (pos + 8));
+                    break;
+                }
+                pos += 8L + size + (size & 1);
+            }
+            if (!info.playablePcm() || info.dataOff < 44) throw new Exception("WAV 格式无法直接播放");
+            return info;
+        } finally {
+            raf.close();
+        }
+    }
+
+    public static long durationMs(File file) {
+        try {
+            return readInfo(file).durationMs();
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    public static String describe(File file) {
+        try {
+            Info info = readInfo(file);
+            return String.format(Locale.US, "%dHz / %dch / %dbit / %.1fs / %dB",
+                    info.rate, info.ch, info.bits, info.durationMs() / 1000.0, file.length());
+        } catch (Exception e) {
+            return "非 WAV";
+        }
+    }
+
+    public static String clock(long ms) {
+        if (ms < 0) ms = 0;
+        long sec = ms / 1000L;
+        return String.format(Locale.CHINA, "%d:%02d", sec / 60L, sec % 60L);
+    }
+
+    /**
+     * 从 offsetMs 截到文件末尾，前 20ms 淡入。talkVol &lt;= 0 时缩放音量；&gt; 0 时按喊话增强。
+     */
+    public static void writePlayFile(File src, File dest, int offsetMs, int talkVol) throws Exception {
+        Info info = readInfo(src);
+        int frameBytes = info.ch * 2;
+        long start = 0L;
+        if (offsetMs > 0) {
+            start = ((long) offsetMs) * info.rate / 1000L * frameBytes;
+            start -= start % frameBytes;
+        }
+        if (start >= info.dataLen - frameBytes) throw new Exception("续播位置超出末尾");
+        int outLen = (int) (info.dataLen - start);
+        File parent = dest.getParentFile();
+        if (parent != null && !parent.exists()) parent.mkdirs();
+        File tmp = new File(dest.getAbsolutePath() + ".part");
+        FileInputStream in = new FileInputStream(src);
+        FileOutputStream out = new FileOutputStream(tmp);
+        try {
+            skipFully(in, info.dataOff + start);
+            byte[] pcm = new byte[outLen];
+            int got = 0;
+            while (got < outLen) {
+                int n = in.read(pcm, got, outLen - got);
+                if (n < 0) break;
+                got += n;
+            }
+            if (got < frameBytes) throw new Exception("截取后的音频过短");
+            if (got < outLen) {
+                byte[] slim = new byte[got - (got % frameBytes)];
+                System.arraycopy(pcm, 0, slim, 0, slim.length);
+                pcm = slim;
+                outLen = pcm.length;
+            }
+            fadeIn(pcm, info.rate, info.ch, 20);
+            if (talkVol > 0) pcm = loud(pcm, talkVol);
+            else if (talkVol < 0) pcm = scale(pcm, (talkVol + 100.0) / 100.0);
+            out.write(header(pcm.length, info.rate, info.ch, 16));
+            out.write(pcm);
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+            try { out.close(); } catch (Exception ignored) {}
+        }
+        if (dest.exists() && !dest.delete()) {
+            tmp.delete();
+            throw new Exception("无法写入播放文件");
+        }
+        if (!tmp.renameTo(dest)) {
+            tmp.delete();
+            throw new Exception("无法保存播放文件");
+        }
     }
 
     public static long durationMs(byte[] wav) {
@@ -189,6 +347,32 @@ public final class Wav {
         if (talkVol > 0) pcm = loud(pcm, talkVol);
         else pcm = scale(pcm, (talkVol + 100.0) / 100.0);
         return pcmToWav(pcm, 48000, 1, 16);
+    }
+
+    private static void skipFully(FileInputStream in, long n) throws Exception {
+        long left = n;
+        while (left > 0) {
+            long skipped = in.skip(left);
+            if (skipped <= 0) {
+                if (in.read() < 0) throw new Exception("WAV 数据不完整");
+                skipped = 1;
+            }
+            left -= skipped;
+        }
+    }
+
+    private static void fadeIn(byte[] pcm, int rate, int ch, int fadeMs) {
+        if (pcm == null || pcm.length < 4 || rate < 1 || ch < 1) return;
+        int fadeBytes = (rate * fadeMs / 1000) * ch * 2;
+        if (fadeBytes > pcm.length / 2) fadeBytes = pcm.length / 2;
+        fadeBytes -= fadeBytes % 2;
+        if (fadeBytes < 2) return;
+        for (int i = 0; i < fadeBytes; i += 2) {
+            int s = (short) ((pcm[i] & 0xFF) | ((pcm[i + 1] & 0xFF) << 8));
+            int v = (int) ((long) s * i / fadeBytes);
+            pcm[i] = (byte) (v & 0xFF);
+            pcm[i + 1] = (byte) ((v >> 8) & 0xFF);
+        }
     }
 
     public static int dataOffset(byte[] wav) {

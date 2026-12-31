@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -35,3 +38,27 @@ jobs:
           name: talker-apk
           path: out/*.apk
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' app/src/main/AndroidManifest.xml | head -n 1)"
+          if [ -z "$VERSION" ]; then
+            echo "读不到版本号" >&2
+            exit 1
+          fi
+          APK="out/talker-${VERSION}.apk"
+          TAG="v${VERSION}"
+          NOTES="自动编译安装包。此包使用临时签名，只用于确认源码能编过；车机日常安装请使用本地签名包。"
+          if [ ! -f "$APK" ]; then
+            echo "找不到 $APK" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --title "$VERSION" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$APK" --title "$VERSION" --notes "$NOTES"
+          fi

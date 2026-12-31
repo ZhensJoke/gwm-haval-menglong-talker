@@ -3,6 +3,7 @@ package com.zhensjoke.talker;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import java.io.File;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
@@ -82,6 +83,39 @@ final class QnxPlayer {
                 close();
                 tries++;
                 Log.i("TalkQnx", "第 " + tries + " 次播放失败: " + e);
+                if (tries >= 3) return false;
+            }
+        }
+        return false;
+    }
+
+    boolean playMusic(File wav, int httpPort, int qnxVol, long seq, SeqGuard guard) {
+        if (wav == null || !wav.isFile() || wav.length() < 44) return false;
+        String ip = Prefs.qnxIp(sp);
+        String url = "http://" + localIpFor(ip) + ":" + httpPort + "/talk.wav";
+        int ftpWait = (int) Math.min(120000L, Math.max(15000L, wav.length() / 40L + 12000L));
+        int vol = qnxVol < 0 ? 0 : Math.min(100, qnxVol);
+        int tries = 0;
+        while (guard.alive(seq)) {
+            try {
+                Telnet t = ensure();
+                t.run("slay wave 2>/dev/null; killall wave 2>/dev/null", 3000);
+                if (!guard.alive(seq)) return false;
+                String list = t.run("rm -f " + QNX_WAV + "; ftp -o " + QNX_WAV + " " + url
+                        + " 2>&1; ls -l " + QNX_WAV, ftpWait);
+                Log.i("TalkQnx", "音乐 WAV 已下载: " + oneLine(list, 180));
+                if (!guard.alive(seq)) return false;
+                if (!list.contains(String.valueOf(wav.length()))) {
+                    throw new Exception("音频模块没有拉到完整歌曲");
+                }
+                String started = t.run("wave -a0:4 -p" + vol + " " + QNX_WAV
+                        + " </dev/null >/dev/null 2>&1 & echo MUSIC_BG=$?", 5000);
+                Log.i("TalkQnx", "音乐后台启动: " + oneLine(started, 160));
+                return started.contains("MUSIC_BG=");
+            } catch (Exception e) {
+                close();
+                tries++;
+                Log.i("TalkQnx", "第 " + tries + " 次音乐播放失败: " + e);
                 if (tries >= 3) return false;
             }
         }
